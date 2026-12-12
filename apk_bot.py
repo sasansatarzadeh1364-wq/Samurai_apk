@@ -1,4 +1,3 @@
-o
 import telebot
 import os
 import hashlib
@@ -8,15 +7,23 @@ import re
 import shutil
 import requests
 from yaml import load as yaml_load, Loader as yaml_loader
+from google import genai
 
 # ==========================================
-# تنظیمات (توکن خودت را اینجا بگذار)
+# 🔑 تنظیمات (این سه خط را حتماً پر کن)
 # ==========================================
-TOKEN = 'echo "TOKEN=9290165597:AAFppXMm5ptKZCTyNEmciH4rG_rmtLbMYh4 .env'
-VT_API_KEY = 'کلید_API_ویروس_توتال_رو_اینجا_بذار' # اگر نداری، همینطور بگذار
+TOKEN = '9007526910:AAHfPaPyJ7nH1y8bjUo0RE5wxuqZ8T7w0To'
+VT_API_KEY = 'کلید_API_ویروس_توتال_رو_اینجا_بذار'
+GEMINI_API_KEY = 'AQ.Ab8RN6ISG2W0FWNEujWaZJGnCyoWoqzAmPKR_0BCYoiwruJ3SA'
 
 bot = telebot.TeleBot(TOKEN)
 BASE_DIR = os.getcwd()
+
+# اتصال به هوش مصنوعی (اگر کلید معتبر باشد)
+try:
+    ai_client = genai.Client(api_key=GEMINI_API_KEY)
+except Exception:
+    ai_client = None
 
 # الگوهای رایج برای پیدا کردن کلیدهای API
 SECRET_PATTERNS = {
@@ -42,6 +49,8 @@ class APKParse:
         self.urls = set()
         self.secrets = set()
         self.vt_result = "بررسی نشده"
+        self.is_spyware = False
+        self.spy_flags = []
 
     def read_yaml(self):
         path = self.output_path + '/apktool.yml'
@@ -73,6 +82,14 @@ class APKParse:
         except Exception:
             pass
 
+        # تشخیص جاسوس‌افزار
+        perm_names = [p.split('.')[-1] for p in self.permissions]
+        if 'CAMERA' in perm_names: self.spy_flags.append("دوربین")
+        if 'RECORD_AUDIO' in perm_names: self.spy_flags.append("میکروفون")
+        if 'SYSTEM_ALERT_WINDOW' in perm_names: self.spy_flags.append("نمایش پنجره مخفی")
+        if 'INTERNET' in perm_names and len(self.spy_flags) > 0:
+            self.is_spyware = True
+
     def find_urls_and_secrets(self):
         url_pattern = re.compile(r'https?://[^\s"\'<>]+')
         for root, _, files in os.walk(self.output_path):
@@ -93,7 +110,7 @@ class APKParse:
         if not VT_API_KEY or VT_API_KEY.startswith('کلید_API'):
             self.vt_result = "کلید API تنظیم نشده است."
             return
-        url = f"https://www.virustotal.com/api/v3/files/{self.checksum_sha256}" # استفاده از SHA-256
+        url = f"https://www.virustotal.com/api/v3/files/{self.checksum_sha256}"
         try:
             response = requests.get(url, headers={"x-apikey": VT_API_KEY})
             if response.status_code == 200:
@@ -149,23 +166,14 @@ class TXTParse:
 
     def analyze(self):
         self.read_file()
-        
         url_pattern = re.compile(r'https?://[^\s"\'<>]+')
-        for m in url_pattern.findall(self.content):
-            self.urls.add(m)
-            
+        for m in url_pattern.findall(self.content): self.urls.add(m)
         for name, pattern in SECRET_PATTERNS.items():
-            for match in re.findall(pattern, self.content):
-                self.secrets.add(f"{name}: {match}")
+            for match in re.findall(pattern, self.content): self.secrets.add(f"{name}: {match}")
                 
-        suspicious_patterns = [
-            r'powershell\s+-e', r'Invoke-WebRequest', r'wget\s+http', 
-            r'curl\s+http', r'bash\s+-i', r'nc\s+-e', r'/bin/sh',
-            r'eval\(', r'base64_decode'
-        ]
+        suspicious_patterns = [r'powershell\s+-e', r'Invoke-WebRequest', r'wget\s+http', r'curl\s+http', r'bash\s+-i', r'nc\s+-e', r'/bin/sh', r'eval\(', r'base64_decode']
         for pat in suspicious_patterns:
-            if re.search(pat, self.content, re.IGNORECASE):
-                self.suspicious_commands.add(pat)
+            if re.search(pat, self.content, re.IGNORECASE): self.suspicious_commands.add(pat)
 
 
 # ==========================================
@@ -175,17 +183,14 @@ class TXTParse:
 def start(msg):
     text = (
         "👋 سلام!\n\n"
-        "من یک ربات تحلیل‌گر فایل هستم.\n"
+        "من یک ربات تحلیل‌گر فوق‌پیشرفته (نسخه هوش مصنوعی) هستم.\n"
         "می‌توانید فایل‌های **APK** یا **TXT** برای من بفرستید:\n\n"
         "📱 **برای APK:**\n"
-        "• اطلاعات پکیج و نسخه\n"
-        "• اسکن با ۷۰ آنتی‌ویروس (VirusTotal)\n"
-        "• مجوزهای خطرناک و تشخیص جاسوس‌افزار\n"
-        "• هش SHA-1 و SHA-256\n\n"
+        "• تشخیص جاسوس‌افزار\n"
+        "• تحلیل کدها توسط هوش مصنوعی\n\n"
         "📄 **برای TXT:**\n"
-        "• استخراج لینک‌های موجود\n"
-        "• پیدا کردن کلیدهای API و رمزها\n"
-        "• تشخیص دستورات مخرب (مثل PowerShell یا Curl)\n\n"
+        "• استخراج لینک‌ها و کلیدها\n"
+        "• تشخیص دستورات مخرب\n\n"
         "⚠️ محدودیت: فایل‌ها باید زیر ۲۰ مگابایت باشند."
     )
     bot.reply_to(msg, text, parse_mode='Markdown')
@@ -219,7 +224,6 @@ def handle_file(msg):
         f.write(downloaded)
 
     try:
-        # ---------------- پردازش APK ----------------
         if filename_lower.endswith('.apk'):
             bot.reply_to(msg, "🔍 در حال تحلیل فایل APK... (کمی صبر کنید)")
             out_path = os.path.join(user_dir, 'parsed')
@@ -234,25 +238,10 @@ def handle_file(msg):
                 f"🛡 **VirusTotal:** {parser.vt_result}\n\n"
             )
 
-            dangerous = {'READ_SMS', 'SEND_SMS', 'RECEIVE_SMS', 'READ_CONTACTS', 'WRITE_CONTACTS', 'CAMERA', 'RECORD_AUDIO', 'SYSTEM_ALERT_WINDOW', 'RECEIVE_BOOT_COMPLETED', 'READ_CALL_LOG', 'WRITE_CALL_LOG', 'CALL_PHONE', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION'}
-            bad_perms = [p for p in parser.permissions if p.split('.')[-1] in dangerous]
-
-            is_spyware = False
-            spy_flags = []
-            if 'CAMERA' in [p.split('.')[-1] for p in parser.permissions]: spy_flags.append("دوربین")
-            if 'RECORD_AUDIO' in [p.split('.')[-1] for p in parser.permissions]: spy_flags.append("میکروفون")
-            if 'SYSTEM_ALERT_WINDOW' in [p.split('.')[-1] for p in parser.permissions]: spy_flags.append("نمایش پنجره مخفی")
-            if 'INTERNET' in [p.split('.')[-1] for p in parser.permissions] and len(spy_flags) > 0:
-                is_spyware = True
-
-            if is_spyware:
+            if parser.is_spyware:
                 result = f"🚨 **هشدار! این فایل احتمالاً جاسوس‌افزار است!** 🚨\n\n" + result
                 result += "\n**دلایل مشکوک بودن:**\n"
-                for flag in spy_flags: result += f"• {flag}\n"
-
-            if bad_perms:
-                result += f"\n⚠️ **مجوزهای خطرناک ({len(bad_perms)}):**\n"
-                for p in bad_perms: result += f"• `{p}`\n"
+                for flag in parser.spy_flags: result += f"• {flag}\n"
 
             if parser.secrets:
                 result += f"\n🚨 **کلیدهای API پنهان ({len(parser.secrets)}):**\n"
@@ -260,8 +249,19 @@ def handle_file(msg):
 
             result += f"\n🔐 **کل مجوزها:** {len(parser.permissions)}\n"
             result += f"🌐 **لینک‌های یافت شده:** {len(parser.urls)}"
+
+            bot.send_message(msg.chat.id, result, parse_mode='Markdown')
+
+            # ---- بخش هوش مصنوعی برای APK ----
+            if ai_client:
+                bot.reply_to(msg, "🧠 در حال دریافت نظر هوش مصنوعی درباره این فایل...")
+                prompt = f"من یک فایل APK به نام {parser.bundle_id} را با این مجوزها تحلیل کردم: {', '.join(parser.permissions)}. آیا این فایل خطرناک است؟ خیلی مختصر و به زبان فارسی توضیح بده."
+                try:
+                    response = ai_client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+                    bot.reply_to(msg, f"🤖 **نظر هوش مصنوعی:**\n{response.text}")
+                except Exception:
+                    pass
             
-        # ---------------- پردازش TXT ----------------
         elif filename_lower.endswith('.txt'):
             bot.reply_to(msg, "📄 در حال تحلیل فایل متنی...")
             txt_parser = TXTParse(file_path)
@@ -270,36 +270,27 @@ def handle_file(msg):
             result = f"📄 **تحلیل فایل متنی:** `{filename}`\n\n"
             
             if txt_parser.suspicious_commands:
-                result += f"🚨 **دستورات مخرب یافت شد!** (احتمال بدافزار)\n"
-                for cmd in txt_parser.suspicious_commands:
-                    result += f"• `{cmd}`\n"
+                result += f"🚨 **دستورات مخرب یافت شد!**\n"
+                for cmd in txt_parser.suspicious_commands: result += f"• `{cmd}`\n"
                 result += "\n"
                 
             if txt_parser.secrets:
                 result += f"🚨 **کلیدهای API پنهان ({len(txt_parser.secrets)}):**\n"
-                for s in list(txt_parser.secrets)[:5]:
-                    result += f"• `{s}`\n"
-                result += "\n"
+                for s in list(txt_parser.secrets)[:5]: result += f"• `{s}`\n"
 
             if txt_parser.urls:
                 result += f"🌐 **لینک‌های یافت شده ({len(txt_parser.urls)}):**\n"
-                for u in list(txt_parser.urls)[:10]:
-                    result += f"• `{u[:60]}`\n"
-                result += "\n"
+                for u in list(txt_parser.urls)[:10]: result += f"• `{u[:60]}`\n"
 
             if not txt_parser.suspicious_commands and not txt_parser.secrets and not txt_parser.urls:
-                result += "✅ هیچ مورد مشکوکی (لینک، کلید API یا دستور مخرب) در این فایل پیدا نشد.\n"
-                result += "*(این فایل از نظر تحلیل متنی پاک به نظر می‌رسد).*"
+                result += "✅ هیچ مورد مشکوکی در این فایل پیدا نشد."
 
-        if len(result) > 4000:
-            result = result[:4000] + "\n..."
-
-        bot.send_message(msg.chat.id, result, parse_mode='Markdown')
+            bot.send_message(msg.chat.id, result, parse_mode='Markdown')
 
     except Exception as e:
         bot.reply_to(msg, f"❌ خطا در تحلیل: {e}")
     finally:
         shutil.rmtree(user_dir, ignore_errors=True)
 
-print("🤖 ربات تحلیل‌گر پیشرفته (APK + TXT + SHA-256) روشن شد...")
+print("🤖 ربات تحلیل‌گر فوق‌پیشرفته (AI) روشن شد...")
 bot.infinity_polling()
