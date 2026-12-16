@@ -1,305 +1,629 @@
-o
-import telebot
-import os
-import hashlib
-import subprocess
-import xmltodict
+# ============================================================
+#  ربات مدیریت پورت — نسخه کامل:
+#  ثبت، حذف، تمدید دستی، تمدید خودکار، پورت دائمی
+# ============================================================
+
+BOT_TOKEN = "8888900886:AAFhLuKR2gSXOifbJQ6XUqR2rYHdBP40qXE"
+
+ADMIN_IDS = {8933484035}
+NOTIFY_CHAT_ID = -1004484718285
+
+DB_PATH = "ports.db"
+PURGE_INTERVAL = 10         # هر چند ثانیه چک انقضا/تمدید انجام شود
+TTL_UNIT_SECONDS = 1        # 1=ثانیه، 60=دقیقه
+
+# ============================================================
+
+import asyncio
+import logging
 import re
-import shutil
-import requests
-from yaml import load as yaml_load, Loader as yaml_loader
+import time
+from contextlib import suppress
+from datetime import datetime, timezone
+from functools import wraps
 
-# ==========================================
-# تنظیمات (توکن خودت را اینجا بگذار)
-# ==========================================
-TOKEN = 'echo "TOKEN=9290165597:AAFppXMm5ptKZCTyNEmciH4rG_rmtLbMYh4 .env'
-VT_API_KEY = 'کلید_API_ویروس_توتال_رو_اینجا_بذار' # اگر نداری، همینطور بگذار
+import aiosqlite
+from telegram.ext import ApplicationBuilder, CommandHandler
 
-bot = telebot.TeleBot(TOKEN)
-BASE_DIR = os.getcwd()
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("port-bot")
 
-# الگوهای رایج برای پیدا کردن کلیدهای API
-SECRET_PATTERNS = {
-    'Google API': r'AIza[0-9A-Za-z\-_]{35}',
-    'Firebase URL': r'https://[a-z0-9-]+\.firebaseio\.com',
-    'AWS Key': r'AKIA[0-9A-Z]{16}',
-    'Stripe Key': r'sk_live_[0-9a-zA-Z]{24}',
-}
-
-# ==========================================
-# کلاس تحلیل‌گر APK
-# ==========================================
-class APKParse:
-    def __init__(self, apk_path, output_path):
-        self.apk_path = apk_path
-        self.output_path = output_path
-        self.bundle_id = None
-        self.version_string = None
-        self.version_code = None
-        self.checksum_sha1 = None
-        self.checksum_sha256 = None
-        self.permissions = []
-        self.urls = set()
-        self.secrets = set()
-        self.vt_result = "بررسی نشده"
-
-    def read_yaml(self):
-        path = self.output_path + '/apktool.yml'
-        with open(path) as file:
-            yaml_content = file.readlines()
-        if yaml_content and yaml_content[0].startswith('!!brut.androlib'):
-            del yaml_content[0]
-        return yaml_load('\n'.join(yaml_content), yaml_loader)
-
-    def read_xml(self):
-        path = self.output_path + '/AndroidManifest.xml'
-        with open(path) as file:
-            return xmltodict.parse(file.read())
-
-    def extract_information(self):
-        try:
-            yaml_data = self.read_yaml()
-            xml_data = self.read_xml()
-            version_info = yaml_data.get('versionInfo', {})
-            self.version_code = version_info.get('versionCode', '?')
-            self.version_string = version_info.get('versionName', '?')
-            self.bundle_id = xml_data['manifest'].get('@package', '?')
-
-            perms = xml_data['manifest'].get('uses-permission', [])
-            if isinstance(perms, dict): perms = [perms]
-            for p in perms:
-                name = p.get('@android:name', '')
-                if name: self.permissions.append(name.replace('android.permission.', ''))
-        except Exception:
-            pass
-
-    def find_urls_and_secrets(self):
-        url_pattern = re.compile(r'https?://[^\s"\'<>]+')
-        for root, _, files in os.walk(self.output_path):
-            for file in files:
-                if file.endswith(('.xml', '.html', '.smali', '.json')):
-                    try:
-                        with open(os.path.join(root, file), errors='ignore') as f:
-                            content = f.read()
-                            for m in url_pattern.findall(content):
-                                self.urls.add(m)
-                            for name, pattern in SECRET_PATTERNS.items():
-                                for match in re.findall(pattern, content):
-                                    self.secrets.add(f"{name}: {match}")
-                    except Exception:
-                        pass
-
-    def check_virustotal(self):
-        if not VT_API_KEY or VT_API_KEY.startswith('کلید_API'):
-            self.vt_result = "کلید API تنظیم نشده است."
-            return
-        url = f"https://www.virustotal.com/api/v3/files/{self.checksum_sha256}" # استفاده از SHA-256
-        try:
-            response = requests.get(url, headers={"x-apikey": VT_API_KEY})
-            if response.status_code == 200:
-                stats = response.json()['data']['attributes']['last_analysis_stats']
-                malicious = stats.get('malicious', 0)
-                total = sum(stats.values())
-                if malicious > 0:
-                    self.vt_result = f"⚠️ خطر! {malicious} از {total} آنتی‌ویروس آن را مخرب دانسته‌اند."
-                else:
-                    self.vt_result = f"✅ پاک! هیچ‌کدام از {total} آنتی‌ویروس آن را مخرب نمی‌دانند."
-            elif response.status_code == 404:
-                self.vt_result = "ℹ️ این فایل در دیتابیس VirusTotal یافت نشد (جدید است)."
-            else:
-                self.vt_result = "❌ خطا در VirusTotal."
-        except Exception:
-            self.vt_result = "❌ خطای شبکه در ارتباط با VirusTotal."
-
-    def generate_checksums(self):
-        ch_sha1 = hashlib.sha1()
-        ch_sha256 = hashlib.sha256()
-        with open(self.apk_path, 'rb') as f:
-            for chunk in iter(lambda: f.read(63536), b''):
-                ch_sha1.update(chunk)
-                ch_sha256.update(chunk)
-        self.checksum_sha1 = ch_sha1.hexdigest()
-        self.checksum_sha256 = ch_sha256.hexdigest()
-
-    def work(self):
-        subprocess.run(['apktool', 'd', self.apk_path, '-o', self.output_path, '-f'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.extract_information()
-        self.find_urls_and_secrets()
-        self.generate_checksums()
-        self.check_virustotal()
+NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
-# ==========================================
-# کلاس تحلیل‌گر TXT
-# ==========================================
-class TXTParse:
-    def __init__(self, txt_path):
-        self.txt_path = txt_path
-        self.content = ""
-        self.urls = set()
-        self.secrets = set()
-        self.suspicious_commands = set()
-
-    def read_file(self):
-        try:
-            with open(self.txt_path, 'r', encoding='utf-8', errors='ignore') as f:
-                self.content = f.read()
-        except Exception:
-            pass
-
-    def analyze(self):
-        self.read_file()
-        
-        url_pattern = re.compile(r'https?://[^\s"\'<>]+')
-        for m in url_pattern.findall(self.content):
-            self.urls.add(m)
-            
-        for name, pattern in SECRET_PATTERNS.items():
-            for match in re.findall(pattern, self.content):
-                self.secrets.add(f"{name}: {match}")
-                
-        suspicious_patterns = [
-            r'powershell\s+-e', r'Invoke-WebRequest', r'wget\s+http', 
-            r'curl\s+http', r'bash\s+-i', r'nc\s+-e', r'/bin/sh',
-            r'eval\(', r'base64_decode'
-        ]
-        for pat in suspicious_patterns:
-            if re.search(pat, self.content, re.IGNORECASE):
-                self.suspicious_commands.add(pat)
-
-
-# ==========================================
-# مدیریت ربات تلگرام
-# ==========================================
-@bot.message_handler(commands=['start', 'help'])
-def start(msg):
-    text = (
-        "👋 سلام!\n\n"
-        "من یک ربات تحلیل‌گر فایل هستم.\n"
-        "می‌توانید فایل‌های **APK** یا **TXT** برای من بفرستید:\n\n"
-        "📱 **برای APK:**\n"
-        "• اطلاعات پکیج و نسخه\n"
-        "• اسکن با ۷۰ آنتی‌ویروس (VirusTotal)\n"
-        "• مجوزهای خطرناک و تشخیص جاسوس‌افزار\n"
-        "• هش SHA-1 و SHA-256\n\n"
-        "📄 **برای TXT:**\n"
-        "• استخراج لینک‌های موجود\n"
-        "• پیدا کردن کلیدهای API و رمزها\n"
-        "• تشخیص دستورات مخرب (مثل PowerShell یا Curl)\n\n"
-        "⚠️ محدودیت: فایل‌ها باید زیر ۲۰ مگابایت باشند."
+def fmt_ts(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime(
+        "%Y-%m-%d %H:%M:%S UTC"
     )
-    bot.reply_to(msg, text, parse_mode='Markdown')
 
-@bot.message_handler(content_types=['document'])
-def handle_file(msg):
-    filename = msg.document.file_name or ''
-    filename_lower = filename.lower()
-    
-    if not (filename_lower.endswith('.apk') or filename_lower.endswith('.txt')):
-        bot.reply_to(msg, "❌ لطفاً فقط فایل‌های APK یا TXT بفرستید.")
-        return
 
-    if msg.document.file_size > 20 * 1024 * 1024:
-        bot.reply_to(msg, "❌ فایل بزرگتر از ۲۰ مگابایت است.")
-        return
+def fmt_ttl(seconds: int) -> str:
+    if seconds < 0:
+        return "منقضی"
+    if seconds < 60:
+        return f"{seconds} ثانیه"
+    if seconds < 3600:
+        return f"{seconds // 60} دقیقه"
+    if seconds < 86400:
+        return f"{seconds // 3600} ساعت"
+    return f"{seconds // 86400} روز"
 
-    bot.reply_to(msg, "⏳ در حال دریافت فایل...")
-    try:
-        file_info = bot.get_file(msg.document.file_id)
-        downloaded = bot.download_file(file_info.file_path)
-    except Exception as e:
-        bot.reply_to(msg, f"❌ خطا در دریافت فایل از تلگرام. (فیلترشکن خود را بررسی کنید)")
-        return
 
-    user_dir = os.path.join(BASE_DIR, f'work_{msg.from_user.id}')
-    os.makedirs(user_dir, exist_ok=True)
-    file_path = os.path.join(user_dir, filename)
+class PortManager:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self._lock = asyncio.Lock()
 
-    with open(file_path, 'wb') as f:
-        f.write(downloaded)
+    async def init(self) -> None:
+        async with self._lock:
+            async with aiosqlite.connect(self.db_path) as db:
+                await db.execute("PRAGMA journal_mode=WAL")
+                await db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS ports (
+                        name TEXT PRIMARY KEY,
+                        value TEXT NOT NULL,
+                        expires_at REAL NOT NULL,
+                        created_at REAL NOT NULL,
+                        created_by INTEGER,
+                        auto_renew INTEGER DEFAULT 0,
+                        auto_ttl INTEGER DEFAULT 0,
+                        permanent INTEGER DEFAULT 0
+                    )
+                    """
+                )
+                # ارتقای جدول قدیمی (اگر ستون‌های جدید نبودن)
+                cols = {
+                    row[1]
+                    for row in await (
+                        await db.execute("PRAGMA table_info(ports)")
+                    ).fetchall()
+                }
+                if "auto_renew" not in cols:
+                    await db.execute(
+                        "ALTER TABLE ports ADD COLUMN auto_renew INTEGER DEFAULT 0"
+                    )
+                if "auto_ttl" not in cols:
+                    await db.execute(
+                        "ALTER TABLE ports ADD COLUMN auto_ttl INTEGER DEFAULT 0"
+                    )
+                if "permanent" not in cols:
+                    await db.execute(
+                        "ALTER TABLE ports ADD COLUMN permanent INTEGER DEFAULT 0"
+                    )
 
-    try:
-        # ---------------- پردازش APK ----------------
-        if filename_lower.endswith('.apk'):
-            bot.reply_to(msg, "🔍 در حال تحلیل فایل APK... (کمی صبر کنید)")
-            out_path = os.path.join(user_dir, 'parsed')
-            parser = APKParse(file_path, out_path)
-            parser.work()
+                await db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_ports_expires "
+                    "ON ports(expires_at)"
+                )
+                await db.commit()
 
-            result = (
-                f"📦 **Package:** `{parser.bundle_id}`\n"
-                f"🔢 **Version:** {parser.version_string} (Code: {parser.version_code})\n"
-                f"🔑 **SHA-1:** `{parser.checksum_sha1}`\n"
-                f"🔑 **SHA-256:** `{parser.checksum_sha256}`\n"
-                f"🛡 **VirusTotal:** {parser.vt_result}\n\n"
+    async def set_port(
+        self,
+        name,
+        value,
+        ttl_seconds,
+        created_by=None,
+        auto_renew=False,
+        auto_ttl=0,
+        permanent=False,
+    ):
+        if not NAME_RE.fullmatch(name):
+            raise ValueError(
+                "نام پورت نامعتبر است. فقط حروف انگلیسی، عدد، _ و - مجاز است."
             )
+        if not permanent and ttl_seconds <= 0:
+            raise ValueError("زمان انقضا باید بزرگ‌تر از صفر باشد.")
 
-            dangerous = {'READ_SMS', 'SEND_SMS', 'RECEIVE_SMS', 'READ_CONTACTS', 'WRITE_CONTACTS', 'CAMERA', 'RECORD_AUDIO', 'SYSTEM_ALERT_WINDOW', 'RECEIVE_BOOT_COMPLETED', 'READ_CALL_LOG', 'WRITE_CALL_LOG', 'CALL_PHONE', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION'}
-            bad_perms = [p for p in parser.permissions if p.split('.')[-1] in dangerous]
+        now = time.time()
+        if permanent:
+            expires_at = now + 10**10
+        else:
+            expires_at = now + ttl_seconds
 
-            is_spyware = False
-            spy_flags = []
-            if 'CAMERA' in [p.split('.')[-1] for p in parser.permissions]: spy_flags.append("دوربین")
-            if 'RECORD_AUDIO' in [p.split('.')[-1] for p in parser.permissions]: spy_flags.append("میکروفون")
-            if 'SYSTEM_ALERT_WINDOW' in [p.split('.')[-1] for p in parser.permissions]: spy_flags.append("نمایش پنجره مخفی")
-            if 'INTERNET' in [p.split('.')[-1] for p in parser.permissions] and len(spy_flags) > 0:
-                is_spyware = True
+        async with self._lock:
+            async with aiosqlite.connect(self.db_path) as db:
+                cur = await db.execute(
+                    "SELECT 1 FROM ports WHERE name = ?", (name,)
+                )
+                is_new = (await cur.fetchone()) is None
 
-            if is_spyware:
-                result = f"🚨 **هشدار! این فایل احتمالاً جاسوس‌افزار است!** 🚨\n\n" + result
-                result += "\n**دلایل مشکوک بودن:**\n"
-                for flag in spy_flags: result += f"• {flag}\n"
+                await db.execute(
+                    """
+                    INSERT INTO ports(
+                        name, value, expires_at, created_at, created_by,
+                        auto_renew, auto_ttl, permanent
+                    )
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(name) DO UPDATE SET
+                        value = excluded.value,
+                        expires_at = excluded.expires_at,
+                        created_at = excluded.created_at,
+                        created_by = excluded.created_by,
+                        auto_renew = excluded.auto_renew,
+                        auto_ttl = excluded.auto_ttl,
+                        permanent = excluded.permanent
+                    """,
+                    (
+                        name,
+                        str(value),
+                        expires_at,
+                        now,
+                        created_by,
+                        1 if auto_renew else 0,
+                        int(auto_ttl),
+                        1 if permanent else 0,
+                    ),
+                )
+                await db.commit()
+        return expires_at, is_new
 
-            if bad_perms:
-                result += f"\n⚠️ **مجوزهای خطرناک ({len(bad_perms)}):**\n"
-                for p in bad_perms: result += f"• `{p}`\n"
+    async def extend_port(self, name, ttl_seconds):
+        if ttl_seconds <= 0:
+            raise ValueError("زمان تمدید باید بزرگ‌تر از صفر باشد.")
 
-            if parser.secrets:
-                result += f"\n🚨 **کلیدهای API پنهان ({len(parser.secrets)}):**\n"
-                for s in list(parser.secrets)[:5]: result += f"• `{s}`\n"
+        now = time.time()
+        async with self._lock:
+            async with aiosqlite.connect(self.db_path) as db:
+                cur = await db.execute(
+                    "SELECT value, expires_at, permanent "
+                    "FROM ports WHERE name = ?",
+                    (name,),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    return None
 
-            result += f"\n🔐 **کل مجوزها:** {len(parser.permissions)}\n"
-            result += f"🌐 **لینک‌های یافت شده:** {len(parser.urls)}"
-            
-        # ---------------- پردازش TXT ----------------
-        elif filename_lower.endswith('.txt'):
-            bot.reply_to(msg, "📄 در حال تحلیل فایل متنی...")
-            txt_parser = TXTParse(file_path)
-            txt_parser.analyze()
+                value, old_expires_at, permanent = row
 
-            result = f"📄 **تحلیل فایل متنی:** `{filename}`\n\n"
-            
-            if txt_parser.suspicious_commands:
-                result += f"🚨 **دستورات مخرب یافت شد!** (احتمال بدافزار)\n"
-                for cmd in txt_parser.suspicious_commands:
-                    result += f"• `{cmd}`\n"
-                result += "\n"
-                
-            if txt_parser.secrets:
-                result += f"🚨 **کلیدهای API پنهان ({len(txt_parser.secrets)}):**\n"
-                for s in list(txt_parser.secrets)[:5]:
-                    result += f"• `{s}`\n"
-                result += "\n"
+                if permanent:
+                    return value, old_expires_at, old_expires_at
 
-            if txt_parser.urls:
-                result += f"🌐 **لینک‌های یافت شده ({len(txt_parser.urls)}):**\n"
-                for u in list(txt_parser.urls)[:10]:
-                    result += f"• `{u[:60]}`\n"
-                result += "\n"
+                if old_expires_at <= now:
+                    await db.execute(
+                        "DELETE FROM ports WHERE name = ?", (name,)
+                    )
+                    await db.commit()
+                    return None
 
-            if not txt_parser.suspicious_commands and not txt_parser.secrets and not txt_parser.urls:
-                result += "✅ هیچ مورد مشکوکی (لینک، کلید API یا دستور مخرب) در این فایل پیدا نشد.\n"
-                result += "*(این فایل از نظر تحلیل متنی پاک به نظر می‌رسد).*"
+                new_expires_at = old_expires_at + ttl_seconds
+                await db.execute(
+                    "UPDATE ports SET expires_at = ? WHERE name = ?",
+                    (new_expires_at, name),
+                )
+                await db.commit()
 
-        if len(result) > 4000:
-            result = result[:4000] + "\n..."
+        return value, new_expires_at, old_expires_at
 
-        bot.send_message(msg.chat.id, result, parse_mode='Markdown')
+    async def set_auto(self, name, ttl_seconds_or_none):
+        """
+        فعال/غیرفعال کردن auto-renew.
+        اگر ttl_seconds_or_none=None باشد، auto خاموش می‌شود.
+        """
+        async with self._lock:
+            async with aiosqlite.connect(self.db_path) as db:
+                cur = await db.execute(
+                    "SELECT 1 FROM ports WHERE name = ?", (name,)
+                )
+                if not (await cur.fetchone()):
+                    return None
 
+                if ttl_seconds_or_none is None:
+                    await db.execute(
+                        "UPDATE ports SET auto_renew = 0, auto_ttl = 0 "
+                        "WHERE name = ?",
+                        (name,),
+                    )
+                else:
+                    if ttl_seconds_or_none <= 0:
+                        raise ValueError("زمان auto-renew باید > 0 باشد.")
+                    await db.execute(
+                        "UPDATE ports SET auto_renew = 1, auto_ttl = ? "
+                        "WHERE name = ?",
+                        (int(ttl_seconds_or_none), name),
+                    )
+                await db.commit()
+        return True
+
+    async def get_port(self, name):
+        async with self._lock:
+            async with aiosqlite.connect(self.db_path) as db:
+                cur = await db.execute(
+                    "SELECT name, value, expires_at, created_at, created_by, "
+                    "auto_renew, auto_ttl, permanent "
+                    "FROM ports WHERE name = ?",
+                    (name,),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    return None
+                if not row[7] and row[2] <= time.time():
+                    await db.execute(
+                        "DELETE FROM ports WHERE name = ?", (name,)
+                    )
+                    await db.commit()
+                    return None
+                return row
+
+    async def delete_port(self, name) -> bool:
+        async with self._lock:
+            async with aiosqlite.connect(self.db_path) as db:
+                cur = await db.execute(
+                    "DELETE FROM ports WHERE name = ?", (name,)
+                )
+                await db.commit()
+                return cur.rowcount > 0
+
+    async def list_ports(self, limit=50):
+        now = time.time()
+        async with self._lock:
+            async with aiosqlite.connect(self.db_path) as db:
+                cur = await db.execute(
+                    """
+                    SELECT name, value, expires_at, created_at, created_by,
+                           auto_renew, auto_ttl, permanent
+                    FROM ports
+                    WHERE permanent = 1 OR expires_at > ?
+                    ORDER BY permanent DESC, expires_at ASC
+                    LIMIT ?
+                    """,
+                    (now, limit),
+                )
+                return await cur.fetchall()
+
+    async def process_expirations(self):
+        """
+        - پورت‌های منقضی که auto_renew دارن: خودکار تمدید می‌شن
+        - پورت‌های منقضی بدون auto_renew: حذف می‌شن و برگردونده می‌شن
+        برمی‌گرداند: (expired_rows, renewed_rows)
+        """
+        now = time.time()
+        expired_rows = []
+        renewed_rows = []
+
+        async with self._lock:
+            async with aiosqlite.connect(self.db_path) as db:
+                cur = await db.execute(
+                    "SELECT name, value, expires_at, auto_renew, auto_ttl "
+                    "FROM ports WHERE permanent = 0 AND expires_at <= ?",
+                    (now,),
+                )
+                rows = await cur.fetchall()
+
+                for name, value, expires_at, auto_renew, auto_ttl in rows:
+                    if auto_renew and auto_ttl and auto_ttl > 0:
+                        new_exp = now + int(auto_ttl)
+                        await db.execute(
+                            "UPDATE ports SET expires_at = ? WHERE name = ?",
+                            (new_exp, name),
+                        )
+                        renewed_rows.append((name, value, new_exp))
+                    else:
+                        await db.execute(
+                            "DELETE FROM ports WHERE name = ?", (name,)
+                        )
+                        expired_rows.append((name, value, expires_at))
+
+                await db.commit()
+
+        return expired_rows, renewed_rows
+
+    async def stats(self):
+        now = time.time()
+        async with self._lock:
+            async with aiosqlite.connect(self.db_path) as db:
+                cur = await db.execute("SELECT COUNT(*) FROM ports")
+                total = (await cur.fetchone())[0]
+
+                cur = await db.execute(
+                    "SELECT COUNT(*) FROM ports "
+                    "WHERE permanent = 1 OR expires_at > ?",
+                    (now,),
+                )
+                active = (await cur.fetchone())[0]
+
+                cur = await db.execute(
+                    "SELECT COUNT(*) FROM ports "
+                    "WHERE permanent = 0 AND expires_at <= ?",
+                    (now,),
+                )
+                expired = (await cur.fetchone())[0]
+
+        return {"total": total, "active": active, "expired": expired}
+
+
+async def notify(app, text: str) -> None:
+    try:
+        await app.bot.send_message(
+            chat_id=NOTIFY_CHAT_ID,
+            text=text,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
     except Exception as e:
-        bot.reply_to(msg, f"❌ خطا در تحلیل: {e}")
-    finally:
-        shutil.rmtree(user_dir, ignore_errors=True)
+        logger.warning("ارسال اعلان به %s ناموفق بود: %s", NOTIFY_CHAT_ID, e)
 
-print("🤖 ربات تحلیل‌گر پیشرفته (APK + TXT + SHA-256) روشن شد...")
-bot.infinity_polling()
+
+async def expiration_worker(manager, app, interval):
+    while True:
+        try:
+            expired_rows, renewed_rows = await manager.process_expirations()
+
+            if renewed_rows:
+                logger.info("%s پورت خودکار تمدید شد.", len(renewed_rows))
+                lines = ["♻️ <b>تمدید خودکار</b>:"]
+                for name, value, new_exp in renewed_rows:
+                    lines.append(
+                        f"• <code>{name}</code> = {value} → "
+                        f"{fmt_ts(new_exp)}"
+                    )
+                await notify(app, "\n".join(lines))
+
+            if expired_rows:
+                logger.info(
+                    "%s پورت منقضی حذف شد.", len(expired_rows)
+                )
+                lines = ["⏰ <b>پورت‌های منقضی‌شده</b>:"]
+                for name, value, _ in expired_rows:
+                    lines.append(f"• <code>{name}</code> = {value}")
+                await notify(app, "\n".join(lines))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("خطا در worker")
+        await asyncio.sleep(interval)
+
+
+def admin_only(func):
+    @wraps(func)
+    async def wrapper(update, context):
+        user = update.effective_user
+        admins = context.bot_data.get("admin_ids", set())
+        if not user or user.id not in admins:
+            if update.effective_message:
+                await update.effective_message.reply_text("⛔️ دسترسی ندارید.")
+            return
+        return await func(update, context)
+
+    return wrapper
+
+
+HELP_TEXT = """🤖 <b>مدیریت پورت‌ها</b>
+
+/add &lt;name&gt; &lt;value&gt; &lt;ttl&gt;
+مثال: <code>/add q17avl 1122334455 60</code>
+
+/perm &lt;name&gt; &lt;value&gt;
+پورت دائمی (بدون انقضا)
+
+/extend &lt;name&gt; &lt;ttl&gt;
+تمدید دستی
+
+/auto &lt;name&gt; &lt;ttl&gt;
+فعال‌سازی تمدید خودکار
+مثال: <code>/auto q17avl 60</code>
+
+/unauto &lt;name&gt;
+خاموش کردن تمدید خودکار
+
+/get &lt;name&gt; — مشاهدهٔ پورت
+/del &lt;name&gt; — حذف پورت
+/list — لیست پورت‌های فعال
+/stats — آمار
+/purge — حذف دستی منقضی‌ها
+/help — همین راهنما
+"""
+
+
+def flags_str(auto_renew, auto_ttl, permanent):
+    flags = []
+    if permanent:
+        flags.append("♾ دائمی")
+    if auto_renew and auto_ttl:
+        flags.append(f"♻️ auto/{fmt_ttl(auto_ttl)}")
+    return " ".join(flags) if flags else "—"
+
+
+async def cmd_start(update, context):
+    await update.effective_message.reply_text(HELP_TEXT, parse_mode="HTML")
+
+
+@admin_only
+async def cmd_add(update, context):
+    args = context.args
+    if len(args) < 3:
+        await update.effective_message.reply_text(
+            "فرمت درست: /add <name> <value> <ttl>"
+        )
+        return
+
+    name = args[0]
+    try:
+        ttl_raw = int(args[-1])
+    except ValueError:
+        await update.effective_message.reply_text(
+            "زمان انقضا باید عدد صحیح باشد."
+        )
+        return
+
+    ttl = ttl_raw * TTL_UNIT_SECONDS
+    value = " ".join(args[1:-1])
+    manager = context.bot_data["manager"]
+
+    try:
+        expires_at, is_new = await manager.set_port(
+            name=name,
+            value=value,
+            ttl_seconds=ttl,
+            created_by=update.effective_user.id,
+        )
+    except ValueError as e:
+        await update.effective_message.reply_text(f"❌ {e}")
+        return
+
+    status = "ایجاد شد" if is_new else "به‌روزرسانی شد"
+    await update.effective_message.reply_text(
+        f"✅ پورت <code>{name}</code> {status}.\n"
+        f"مقدار: <code>{value}</code>\n"
+        f"انقضا: {fmt_ts(expires_at)} ({fmt_ttl(ttl)} دیگر)",
+        parse_mode="HTML",
+    )
+
+    icon = "🆕" if is_new else "♻️"
+    await notify(
+        context.application,
+        f"{icon} <b>پورت {status}</b>\n"
+        f"نام: <code>{name}</code>\n"
+        f"مقدار: <code>{value}</code>\n"
+        f"انقضا: {fmt_ts(expires_at)}",
+    )
+
+
+@admin_only
+async def cmd_perm(update, context):
+    args = context.args
+    if len(args) < 2:
+        await update.effective_message.reply_text(
+            "فرمت درست: /perm <name> <value>"
+        )
+        return
+
+    name = args[0]
+    value = " ".join(args[1:])
+    manager = context.bot_data["manager"]
+
+    try:
+        expires_at, is_new = await manager.set_port(
+            name=name,
+            value=value,
+            ttl_seconds=0,
+            created_by=update.effective_user.id,
+            permanent=True,
+        )
+    except ValueError as e:
+        await update.effective_message.reply_text(f"❌ {e}")
+        return
+
+    status = "ایجاد شد" if is_new else "به‌روزرسانی شد"
+    await update.effective_message.reply_text(
+        f"♾ پورت دائمی <code>{name}</code> {status}.\n"
+        f"مقدار: <code>{value}</code>",
+        parse_mode="HTML",
+    )
+
+    await notify(
+        context.application,
+        f"♾ <b>پورت دائمی {status}</b>\n"
+        f"نام: <code>{name}</code>\n"
+        f"مقدار: <code>{value}</code>",
+    )
+
+
+@admin_only
+async def cmd_extend(update, context):
+    if len(context.args) != 2:
+        await update.effective_message.reply_text(
+            "فرمت درست: /extend <name> <ttl>"
+        )
+        return
+
+    name = context.args[0]
+    try:
+        ttl_raw = int(context.args[1])
+    except ValueError:
+        await update.effective_message.reply_text(
+            "زمان تمدید باید عدد صحیح باشد."
+        )
+        return
+
+    ttl = ttl_raw * TTL_UNIT_SECONDS
+    manager = context.bot_data["manager"]
+
+    try:
+        result = await manager.extend_port(name, ttl)
+    except ValueError as e:
+        await update.effective_message.reply_text(f"❌ {e}")
+        return
+
+    if not result:
+        await update.effective_message.reply_text(
+            "❌ پورت پیدا نشد یا منقضی شده است."
+        )
+        return
+
+    value, new_expires_at, _ = result
+    await update.effective_message.reply_text(
+        f"♻️ پورت <code>{name}</code> تمدید شد.\n"
+        f"مقدار: <code>{value}</code>\n"
+        f"انقضای جدید: {fmt_ts(new_expires_at)} "
+        f"({fmt_ttl(int(new_expires_at - time.time()))} دیگر)",
+        parse_mode="HTML",
+    )
+
+    await notify(
+        context.application,
+        f"♻️ <b>پورت تمدید شد</b>\n"
+        f"نام: <code>{name}</code>\n"
+        f"مقدار: <code>{value}</code>\n"
+        f"انقضای جدید: {fmt_ts(new_expires_at)}",
+    )
+
+
+@admin_only
+async def cmd_auto(update, context):
+    if len(context.args) != 2:
+        await update.effective_message.reply_text(
+            "فرمت درست: /auto <name> <ttl>"
+        )
+        return
+
+    name = context.args[0]
+    try:
+        ttl_raw = int(context.args[1])
+    except ValueError:
+        await update.effective_message.reply_text(
+            "زمان auto-renew باید عدد صحیح باشد."
+        )
+        return
+
+    ttl = ttl_raw * TTL_UNIT_SECONDS
+    manager = context.bot_data["manager"]
+
+    try:
+        ok = await manager.set_auto(name, ttl)
+    except ValueError as e:
+        await update.effective_message.reply_text(f"❌ {e}")
+        return
+
+    if not ok:
+        await update.effective_message.reply_text("❌ پورت پیدا نشد.")
+        return
+
+    await update.effective_message.reply_text(
+        f"♻️ تمدید خودکار برای <code>{name}</code> فعال شد.\n"
+        f"هر بار که منقضی بشه، {fmt_ttl(ttl)} دیگه تمدید می‌شه.",
+        parse_mode="HTML",
+    )
+    await notify(
+        context.application,
+        f"♻️ <b>auto-renew فعال شد</b>\n"
+        f"نام: <code>{name}</code>\n"
+        f"بازه: {fmt_ttl(ttl)}",
+    )
+
+
+@admin_only
+async def cmd_unauto(update, context):
+    if len(context.args) != 1:
+        await update.effective_message.reply_text("فرمت: /unauto <name>")
+        return
+
+    name = context.args[0]
+    manager = context.bot_data["manager"]
+
+    ok = await manager.set_auto(name, None)
+    if not ok:
+        await update.effective_message.reply_text("❌ پورت پیدا ن
