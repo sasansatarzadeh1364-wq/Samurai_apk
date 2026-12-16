@@ -17,7 +17,7 @@ from urllib.parse import urlparse, quote
 # ==========================================
 # 🔑 تنظیمات (فقط این سه خط را پر کنید)
 # ==========================================
-TOKEN = '9122793196:AAFDzyp_AFqOaKSj8YDa7ruB2PRjYTBcIdA'
+TOKEN = '9007526910:AAFiBSkwREnHs2b94ChDsSDbkHWWYGlMxeQ'
 VT_API_KEY = 'کلید_API_ویروس_توتال_رو_اینجا_بذار' # اگر نداری، خالی بگذار
 GEMINI_API_KEY = 'کلید_API_هوش_مصنوعی_گوگل_رو_اینجا_بذار' # اگر نداری، خالی بگذار
 
