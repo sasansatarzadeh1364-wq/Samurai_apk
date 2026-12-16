@@ -1,463 +1,273 @@
-# ============================================================
-#  ربات مدیریت پورت — نسخه نهایی تک‌فایلی
-# ============================================================
-
-# ---------- فقط این خط رو عوض کن ----------
-BOT_TOKEN = "8888900886:AAFhLuKR2gSXOifbJQ6XUqR2rYHdBP40qXE"
-
-# ---------- از قبل تنظیم شده ----------
-ADMIN_IDS = {8933484035}              # آیدی عددی خودت ✅
-NOTIFY_CHAT_ID = -1004484718285       # کانال/گروه اعلان ✅
-
-# ---------- تنظیمات اختیاری ----------
-DB_PATH = "ports.db"
-PURGE_INTERVAL = 30          # هر چند ثانیه پورت‌های منقضی چک شوند
-TTL_UNIT_SECONDS = 1         # 1=ثانیه، 60=دقیقه
-
-# ============================================================
-
-import asyncio
-import logging
-import re
-import time
+import asyncio, logging, re, time, os
 from contextlib import suppress
 from datetime import datetime, timezone
 from functools import wraps
-
 import aiosqlite
 from telegram.ext import ApplicationBuilder, CommandHandler
 
-logging.basicConfig(
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    level=logging.INFO,
-)
-logger = logging.getLogger("port-bot")
+BOT_TOKEN = "8888900886:AAFhLuKR2gSXOifbJQ6XUqR2rYHdBP40qXE"
+ADMIN_IDS = {8933484035}
+NOTIFY_CHAT_ID = -1004484718285
+DB_PATH = "ports.db"
+PURGE_INTERVAL = 10
+TTL_UNIT = 1
 
+logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
+log = logging.getLogger("bot")
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
+def ts(x): return datetime.fromtimestamp(x, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+def ttl_s(s):
+    if s < 0: return "منقضی"
+    if s < 60: return f"{s} ثانیه"
+    if s < 3600: return f"{s//60} دقیقه"
+    if s < 86400: return f"{s//3600} ساعت"
+    return f"{s//86400} روز"
 
-def fmt_ts(ts: float) -> str:
-    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime(
-        "%Y-%m-%d %H:%M:%S UTC"
-    )
-
-
-def fmt_ttl(seconds: int) -> str:
-    if seconds < 0:
-        return "منقضی"
-    if seconds < 60:
-        return f"{seconds} ثانیه"
-    if seconds < 3600:
-        return f"{seconds // 60} دقیقه"
-    if seconds < 86400:
-        return f"{seconds // 3600} ساعت"
-    return f"{seconds // 86400} روز"
-
-
-# ---------- لایه داده ----------
-class PortManager:
-    def __init__(self, db_path: str):
-        self.db_path = db_path
-        self._lock = asyncio.Lock()
-
-    async def init(self) -> None:
-        async with self._lock:
-            async with aiosqlite.connect(self.db_path) as db:
-                await db.execute("PRAGMA journal_mode=WAL")
-                await db.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS ports (
-                        name TEXT PRIMARY KEY,
-                        value TEXT NOT NULL,
-                        expires_at REAL NOT NULL,
-                        created_at REAL NOT NULL,
-                        created_by INTEGER
-                    )
-                    """
-                )
-                await db.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_ports_expires "
-                    "ON ports(expires_at)"
-                )
-                await db.commit()
-
-    async def set_port(self, name, value, ttl_seconds, created_by=None):
-        if not NAME_RE.fullmatch(name):
-            raise ValueError(
-                "نام پورت نامعتبر است. فقط حروف انگلیسی، عدد، _ و - مجاز است."
-            )
-        if ttl_seconds <= 0:
-            raise ValueError("زمان انقضا باید بزرگ‌تر از صفر باشد.")
-
+class DB:
+    def __init__(self, p): self.p = p; self.lk = asyncio.Lock()
+    async def init(self):
+        async with self.lk, aiosqlite.connect(self.p) as d:
+            await d.execute("PRAGMA journal_mode=WAL")
+            await d.execute("""CREATE TABLE IF NOT EXISTS ports(
+                name TEXT PRIMARY KEY, value TEXT, expires_at REAL,
+                created_at REAL, created_by INTEGER,
+                auto_renew INTEGER DEFAULT 0, auto_ttl INTEGER DEFAULT 0,
+                permanent INTEGER DEFAULT 0)""")
+            await d.commit()
+    async def set(self, name, val, ttl, uid=None, auto=False, attl=0, perm=False):
+        if not NAME_RE.fullmatch(name): raise ValueError("نام نامعتبر است")
+        if not perm and ttl <= 0: raise ValueError("زمان باید > 0 باشد")
+        now = time.time(); exp = now + (10**10 if perm else ttl)
+        async with self.lk, aiosqlite.connect(self.p) as d:
+            c = await d.execute("SELECT 1 FROM ports WHERE name=?", (name,))
+            new = (await c.fetchone()) is None
+            await d.execute("""INSERT INTO ports(name,value,expires_at,created_at,created_by,auto_renew,auto_ttl,permanent)
+                VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(name) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at,
+                created_at=excluded.created_at,created_by=excluded.created_by,
+                auto_renew=excluded.auto_renew,auto_ttl=excluded.auto_ttl,permanent=excluded.permanent""",
+                (name, str(val), exp, now, uid, int(auto), int(attl), int(perm)))
+            await d.commit()
+        return exp, new
+    async def extend(self, name, ttl):
+        if ttl <= 0: raise ValueError("زمان باید > 0 باشد")
         now = time.time()
-        expires_at = now + ttl_seconds
-
-        async with self._lock:
-            async with aiosqlite.connect(self.db_path) as db:
-                cur = await db.execute(
-                    "SELECT 1 FROM ports WHERE name = ?", (name,)
-                )
-                is_new = (await cur.fetchone()) is None
-
-                await db.execute(
-                    """
-                    INSERT INTO ports(name, value, expires_at, created_at, created_by)
-                    VALUES(?, ?, ?, ?, ?)
-                    ON CONFLICT(name) DO UPDATE SET
-                        value = excluded.value,
-                        expires_at = excluded.expires_at,
-                        created_at = excluded.created_at,
-                        created_by = excluded.created_by
-                    """,
-                    (name, str(value), expires_at, now, created_by),
-                )
-                await db.commit()
-        return expires_at, is_new
-
-    async def get_port(self, name):
-        async with self._lock:
-            async with aiosqlite.connect(self.db_path) as db:
-                cur = await db.execute(
-                    "SELECT name, value, expires_at, created_at, created_by "
-                    "FROM ports WHERE name = ?",
-                    (name,),
-                )
-                row = await cur.fetchone()
-                if not row:
-                    return None
-                if row[2] <= time.time():
-                    await db.execute(
-                        "DELETE FROM ports WHERE name = ?", (name,)
-                    )
-                    await db.commit()
-                    return None
-                return row
-
-    async def delete_port(self, name) -> bool:
-        async with self._lock:
-            async with aiosqlite.connect(self.db_path) as db:
-                cur = await db.execute(
-                    "DELETE FROM ports WHERE name = ?", (name,)
-                )
-                await db.commit()
-                return cur.rowcount > 0
-
-    async def list_ports(self, limit=50):
+        async with self.lk, aiosqlite.connect(self.p) as d:
+            c = await d.execute("SELECT value,expires_at,permanent FROM ports WHERE name=?", (name,))
+            r = await c.fetchone()
+            if not r: return None
+            val, old, perm = r
+            if perm: return val, old
+            if old <= now:
+                await d.execute("DELETE FROM ports WHERE name=?", (name,))
+                await d.commit(); return None
+            new = old + ttl
+            await d.execute("UPDATE ports SET expires_at=? WHERE name=?", (new, name))
+            await d.commit()
+        return val, new
+    async def set_auto(self, name, ttl):
+        async with self.lk, aiosqlite.connect(self.p) as d:
+            c = await d.execute("SELECT 1 FROM ports WHERE name=?", (name,))
+            if not await c.fetchone(): return False
+            if ttl is None:
+                await d.execute("UPDATE ports SET auto_renew=0,auto_ttl=0 WHERE name=?", (name,))
+            else:
+                if ttl <= 0: raise ValueError("زمان باید > 0 باشد")
+                await d.execute("UPDATE ports SET auto_renew=1,auto_ttl=? WHERE name=?", (int(ttl), name))
+            await d.commit()
+        return True
+    async def get(self, name):
+        async with self.lk, aiosqlite.connect(self.p) as d:
+            c = await d.execute("SELECT name,value,expires_at,created_at,created_by,auto_renew,auto_ttl,permanent FROM ports WHERE name=?", (name,))
+            r = await c.fetchone()
+            if not r: return None
+            if not r[7] and r[2] <= time.time():
+                await d.execute("DELETE FROM ports WHERE name=?", (name,))
+                await d.commit(); return None
+            return r
+    async def delete(self, name):
+        async with self.lk, aiosqlite.connect(self.p) as d:
+            c = await d.execute("DELETE FROM ports WHERE name=?", (name,))
+            await d.commit()
+            return c.rowcount > 0
+    async def list(self):
         now = time.time()
-        async with self._lock:
-            async with aiosqlite.connect(self.db_path) as db:
-                cur = await db.execute(
-                    """
-                    SELECT name, value, expires_at, created_at, created_by
-                    FROM ports WHERE expires_at > ?
-                    ORDER BY expires_at ASC
-                    LIMIT ?
-                    """,
-                    (now, limit),
-                )
-                return await cur.fetchall()
-
-    async def pop_expired(self):
-        now = time.time()
-        async with self._lock:
-            async with aiosqlite.connect(self.db_path) as db:
-                cur = await db.execute(
-                    "SELECT name, value, expires_at FROM ports "
-                    "WHERE expires_at <= ?",
-                    (now,),
-                )
-                rows = await cur.fetchall()
-                if rows:
-                    await db.execute(
-                        "DELETE FROM ports WHERE expires_at <= ?", (now,)
-                    )
-                    await db.commit()
-                return rows
-
+        async with self.lk, aiosqlite.connect(self.p) as d:
+            c = await d.execute("SELECT name,value,expires_at,auto_renew,auto_ttl,permanent FROM ports WHERE permanent=1 OR expires_at>? ORDER BY permanent DESC, expires_at ASC LIMIT 50", (now,))
+            return await c.fetchall()
+    async def process(self):
+        now = time.time(); exp=[]; ren=[]
+        async with self.lk, aiosqlite.connect(self.p) as d:
+            c = await d.execute("SELECT name,value,expires_at,auto_renew,auto_ttl FROM ports WHERE permanent=0 AND expires_at<=?", (now,))
+            for n,v,e,a,at in await c.fetchall():
+                if a and at > 0:
+                    ne = now + int(at)
+                    await d.execute("UPDATE ports SET expires_at=? WHERE name=?", (ne,n))
+                    ren.append((n,v,ne))
+                else:
+                    await d.execute("DELETE FROM ports WHERE name=?", (n,))
+                    exp.append((n,v,e))
+            await d.commit()
+        return exp, ren
     async def stats(self):
         now = time.time()
-        async with self._lock:
-            async with aiosqlite.connect(self.db_path) as db:
-                cur = await db.execute("SELECT COUNT(*) FROM ports")
-                total = (await cur.fetchone())[0]
+        async with self.lk, aiosqlite.connect(self.p) as d:
+            t=(await (await d.execute("SELECT COUNT(*) FROM ports")).fetchone())[0]
+            a=(await (await d.execute("SELECT COUNT(*) FROM ports WHERE permanent=1 OR expires_at>?", (now,))).fetchone())[0]
+            e=(await (await d.execute("SELECT COUNT(*) FROM ports WHERE permanent=0 AND expires_at<=?", (now,))).fetchone())[0]
+        return t,a,e
 
-                cur = await db.execute(
-                    "SELECT COUNT(*) FROM ports WHERE expires_at > ?", (now,)
-                )
-                active = (await cur.fetchone())[0]
+async def notify(app, text):
+    with suppress(Exception):
+        await app.bot.send_message(chat_id=NOTIFY_CHAT_ID, text=text, parse_mode="HTML")
 
-                cur = await db.execute(
-                    "SELECT COUNT(*) FROM ports WHERE expires_at <= ?", (now,)
-                )
-                expired = (await cur.fetchone())[0]
-
-        return {"total": total, "active": active, "expired": expired}
-
-
-# ---------- اعلان ----------
-async def notify(app, text: str) -> None:
-    try:
-        await app.bot.send_message(
-            chat_id=NOTIFY_CHAT_ID,
-            text=text,
-            disable_web_page_preview=True,
-        )
-    except Exception as e:
-        logger.warning("ارسال اعلان به %s ناموفق بود: %s", NOTIFY_CHAT_ID, e)
-
-
-# ---------- Worker انقضا ----------
-async def expiration_worker(manager, app, interval):
+async def worker(db, app, iv):
     while True:
         try:
-            expired_rows = await manager.pop_expired()
-            if expired_rows:
-                logger.info(
-                    "تعداد %s پورت منقضی‌شده حذف شد.", len(expired_rows)
-                )
-                lines = ["⏰ <b>پورت‌های منقضی‌شده</b>:"]
-                for name, value, _ in expired_rows:
-                    lines.append(f"• <code>{name}</code> = {value}")
-                await notify(app, "\n".join(lines))
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("خطا در worker انقضا")
-        await asyncio.sleep(interval)
+            exp, ren = await db.process()
+            if ren:
+                txt = "♻️ <b>تمدید خودکار</b>:\n" + "\n".join(f"• <code>{n}</code> = {v}" for n,v,_ in ren)
+                await notify(app, txt)
+            if exp:
+                txt = "⏰ <b>پورت‌های منقضی‌شده</b>:\n" + "\n".join(f"• <code>{n}</code> = {v}" for n,v,_ in exp)
+                await notify(app, txt)
+        except asyncio.CancelledError: raise
+        except Exception: log.exception("worker")
+        await asyncio.sleep(iv)
 
-
-# ---------- دسترسی ----------
-def admin_only(func):
-    @wraps(func)
-    async def wrapper(update, context):
-        user = update.effective_user
-        admins = context.bot_data.get("admin_ids", set())
-        if not user or user.id not in admins:
-            if update.effective_message:
-                await update.effective_message.reply_text("⛔️ دسترسی ندارید.")
+def admin(f):
+    @wraps(f)
+    async def w(u, c):
+        if not u.effective_user or u.effective_user.id not in c.bot_data["admins"]:
+            await u.effective_message.reply_text("⛔️ دسترسی ندارید")
             return
-        return await func(update, context)
+        return await f(u, c)
+    return w
 
-    return wrapper
+HELP = """<b>مدیریت پورت</b>
+/add name value ttl
+/perm name value (دائمی)
+/extend name ttl (تمدید دستی)
+/auto name ttl (تمدید خودکار)
+/unauto name
+/get name /del name /list /stats /purge"""
 
+async def start(u,c): await u.effective_message.reply_text(HELP, parse_mode="HTML")
 
-# ---------- دستورات ----------
-HELP_TEXT = """🤖 <b>مدیریت پورت‌ها</b>
+@admin
+async def add(u,c):
+    a=c.args
+    if len(a)<3: return await u.effective_message.reply_text("فرمت: /add name value ttl")
+    try: t=int(a[-1])*TTL_UNIT
+    except: return await u.effective_message.reply_text("ttl باید عدد باشد")
+    n=a[0]; v=" ".join(a[1:-1])
+    try: exp,new=await c.bot_data["db"].set(n,v,t,u.effective_user.id)
+    except Exception as e: return await u.effective_message.reply_text(f"❌ {e}")
+    st="ایجاد شد" if new else "به‌روزرسانی شد"
+    await u.effective_message.reply_text(f"✅ <code>{n}</code> {st}\nمقدار: <code>{v}</code>\nانقضا: {ts(exp)} ({ttl_s(t)})", parse_mode="HTML")
+    await notify(c.application, f"🆕 <b>پورت {st}</b>\nنام: <code>{n}</code>\nمقدار: <code>{v}</code>\nانقضا: {ts(exp)}")
 
-/add &lt;name&gt; &lt;value&gt; &lt;ttl&gt;
-مثال: <code>/add q17avl 1122334455 30</code>
+@admin
+async def perm(u,c):
+    a=c.args
+    if len(a)<2: return await u.effective_message.reply_text("فرمت: /perm name value")
+    n=a[0]; v=" ".join(a[1:])
+    try: _,new=await c.bot_data["db"].set(n,v,0,u.effective_user.id,perm=True)
+    except Exception as e: return await u.effective_message.reply_text(f"❌ {e}")
+    st="ایجاد شد" if new else "به‌روزرسانی شد"
+    await u.effective_message.reply_text(f"♾ <code>{n}</code> دائمی {st}\nمقدار: <code>{v}</code>", parse_mode="HTML")
+    await notify(c.application, f"♾ <b>پورت دائمی {st}</b>\nنام: <code>{n}</code>\nمقدار: <code>{v}</code>")
 
-/get &lt;name&gt; — مشاهدهٔ پورت
-/del &lt;name&gt; — حذف پورت
-/list — لیست پورت‌های فعال
-/stats — آمار
-/purge — حذف دستی منقضی‌ها
-/help — همین راهنما
-"""
+@admin
+async def extend(u,c):
+    if len(c.args)!=2: return await u.effective_message.reply_text("فرمت: /extend name ttl")
+    n=c.args[0]
+    try: t=int(c.args[1])*TTL_UNIT
+    except: return await u.effective_message.reply_text("ttl باید عدد باشد")
+    try: r=await c.bot_data["db"].extend(n,t)
+    except Exception as e: return await u.effective_message.reply_text(f"❌ {e}")
+    if not r: return await u.effective_message.reply_text("❌ پورت پیدا نشد یا منقضی شده")
+    v,exp=r
+    await u.effective_message.reply_text(f"♻️ <code>{n}</code> تمدید شد\nانقضای جدید: {ts(exp)}", parse_mode="HTML")
+    await notify(c.application, f"♻️ <b>تمدید دستی</b>\nنام: <code>{n}</code>\nمقدار: <code>{v}</code>\nانقضا: {ts(exp)}")
 
+@admin
+async def auto(u,c):
+    if len(c.args)!=2: return await u.effective_message.reply_text("فرمت: /auto name ttl")
+    n=c.args[0]
+    try: t=int(c.args[1])*TTL_UNIT
+    except: return await u.effective_message.reply_text("ttl باید عدد باشد")
+    try: ok=await c.bot_data["db"].set_auto(n,t)
+    except Exception as e: return await u.effective_message.reply_text(f"❌ {e}")
+    if not ok: return await u.effective_message.reply_text("❌ پورت پیدا نشد")
+    await u.effective_message.reply_text(f"♻️ تمدید خودکار <code>{n}</code> فعال شد ({ttl_s(t)})", parse_mode="HTML")
 
-async def cmd_start(update, context):
-    await update.effective_message.reply_text(HELP_TEXT, parse_mode="HTML")
+@admin
+async def unauto(u,c):
+    if len(c.args)!=1: return await u.effective_message.reply_text("فرمت: /unauto name")
+    ok=await c.bot_data["db"].set_auto(c.args[0], None)
+    await u.effective_message.reply_text("✅ خاموش شد" if ok else "❌ پیدا نشد")
 
+@admin
+async def get(u,c):
+    if len(c.args)!=1: return await u.effective_message.reply_text("فرمت: /get name")
+    r=await c.bot_data["db"].get(c.args[0])
+    if not r: return await u.effective_message.reply_text("❌ پیدا نشد یا منقضی شده")
+    n,v,exp,cr,by,ar,at,pm=r
+    ex="♾ دائمی" if pm else f"{ts(exp)} ({ttl_s(int(exp-time.time()))})"
+    fl=[]
+    if pm: fl.append("دائمی")
+    if ar and at: fl.append(f"auto/{ttl_s(at)}")
+    await u.effective_message.reply_text(f"نام: <code>{n}</code>\nمقدار: <code>{v}</code>\nانقضا: {ex}\nوضعیت: {' '.join(fl) or '-'}", parse_mode="HTML")
 
-@admin_only
-async def cmd_add(update, context):
-    args = context.args
-    if len(args) < 3:
-        await update.effective_message.reply_text(
-            "فرمت درست: /add <name> <value> <ttl>"
-        )
-        return
+@admin
+async def dele(u,c):
+    if len(c.args)!=1: return await u.effective_message.reply_text("فرمت: /del name")
+    n=c.args[0]
+    if await c.bot_data["db"].delete(n):
+        await u.effective_message.reply_text(f"🗑 <code>{n}</code> حذف شد", parse_mode="HTML")
+        await notify(c.application, f"🗑 <b>حذف شد</b>\n<code>{n}</code>")
+    else: await u.effective_message.reply_text("❌ پیدا نشد")
 
-    name = args[0]
-    try:
-        ttl_raw = int(args[-1])
-    except ValueError:
-        await update.effective_message.reply_text(
-            "زمان انقضا باید عدد صحیح باشد."
-        )
-        return
+@admin
+async def lst(u,c):
+    rows=await c.bot_data["db"].list()
+    if not rows: return await u.effective_message.reply_text("هیچ پورت فعالی نیست")
+    out=["📋 <b>پورت‌های فعال</b>:"]
+    for n,v,exp,ar,at,pm in rows:
+        t="♾" if pm else ttl_s(int(exp-time.time()))
+        out.append(f"• <code>{n}</code> = {v} | {t}")
+    await u.effective_message.reply_text("\n".join(out), parse_mode="HTML")
 
-    ttl = ttl_raw * TTL_UNIT_SECONDS
-    value = " ".join(args[1:-1])
-    manager = context.bot_data["manager"]
+@admin
+async def stats(u,c):
+    t,a,e=await c.bot_data["db"].stats()
+    await u.effective_message.reply_text(f"📊 کل:{t} فعال:{a} منقضی:{e}")
 
-    try:
-        expires_at, is_new = await manager.set_port(
-            name=name,
-            value=value,
-            ttl_seconds=ttl,
-            created_by=update.effective_user.id,
-        )
-    except ValueError as e:
-        await update.effective_message.reply_text(f"❌ {e}")
-        return
+@admin
+async def purge(u,c):
+    exp,ren=await c.bot_data["db"].process()
+    await u.effective_message.reply_text(f"🧹 {len(exp)} حذف، ♻️ {len(ren)} تمدید")
 
-    status = "ایجاد شد" if is_new else "به‌روزرسانی شد"
-    await update.effective_message.reply_text(
-        f"✅ پورت <code>{name}</code> {status}.\n"
-        f"مقدار: <code>{value}</code>\n"
-        f"انقضا: {fmt_ts(expires_at)} ({fmt_ttl(ttl)} دیگر)",
-        parse_mode="HTML",
-    )
-
-    icon = "🆕" if is_new else "♻️"
-    await notify(
-        context.application,
-        f"{icon} <b>پورت {status}</b>\n"
-        f"نام: <code>{name}</code>\n"
-        f"مقدار: <code>{value}</code>\n"
-        f"انقضا: {fmt_ts(expires_at)}",
-    )
-
-
-@admin_only
-async def cmd_get(update, context):
-    if len(context.args) != 1:
-        await update.effective_message.reply_text("فرمت: /get <name>")
-        return
-
-    name = context.args[0]
-    manager = context.bot_data["manager"]
-    row = await manager.get_port(name)
-
-    if not row:
-        await update.effective_message.reply_text(
-            "❌ پورت پیدا نشد یا منقضی شده است."
-        )
-        return
-
-    name, value, expires_at, created_at, created_by = row
-    remaining = int(expires_at - time.time())
-    await update.effective_message.reply_text(
-        f"نام: <code>{name}</code>\n"
-        f"مقدار: <code>{value}</code>\n"
-        f"انقضا: {fmt_ts(expires_at)} ({fmt_ttl(remaining)} دیگر)\n"
-        f"ساخته‌شده در: {fmt_ts(created_at)}\n"
-        f"سازنده: <code>{created_by}</code>",
-        parse_mode="HTML",
-    )
-
-
-@admin_only
-async def cmd_del(update, context):
-    if len(context.args) != 1:
-        await update.effective_message.reply_text("فرمت: /del <name>")
-        return
-
-    name = context.args[0]
-    manager = context.bot_data["manager"]
-    deleted = await manager.delete_port(name)
-
-    if deleted:
-        await update.effective_message.reply_text(
-            f"🗑 پورت <code>{name}</code> حذف شد.", parse_mode="HTML"
-        )
-        await notify(
-            context.application,
-            f"🗑 <b>پورت حذف شد</b>\nنام: <code>{name}</code>",
-        )
-    else:
-        await update.effective_message.reply_text("❌ پورت پیدا نشد.")
-
-
-@admin_only
-async def cmd_list(update, context):
-    manager = context.bot_data["manager"]
-    rows = await manager.list_ports(limit=50)
-
-    if not rows:
-        await update.effective_message.reply_text(
-            "هیچ پورت فعالی وجود ندارد."
-        )
-        return
-
-    lines = ["📋 <b>پورت‌های فعال</b>:"]
-    for name, value, expires_at, _, _ in rows:
-        remaining = int(expires_at - time.time())
-        lines.append(
-            f"• <code>{name}</code> = {value} | {fmt_ttl(remaining)} دیگر"
-        )
-    await update.effective_message.reply_text(
-        "\n".join(lines), parse_mode="HTML"
-    )
-
-
-@admin_only
-async def cmd_stats(update, context):
-    manager = context.bot_data["manager"]
-    s = await manager.stats()
-    await update.effective_message.reply_text(
-        f"📊 <b>آمار پورت‌ها</b>\n"
-        f"کل: {s['total']}\n"
-        f"فعال: {s['active']}\n"
-        f"منقضی: {s['expired']}",
-        parse_mode="HTML",
-    )
-
-
-@admin_only
-async def cmd_purge(update, context):
-    manager = context.bot_data["manager"]
-    rows = await manager.pop_expired()
-    await update.effective_message.reply_text(
-        f"🧹 {len(rows)} پورت منقضی‌شده حذف شد."
-    )
-    if rows:
-        lines = ["🧹 <b>پاک‌سازی دستی</b>:"]
-        for name, value, _ in rows:
-            lines.append(f"• <code>{name}</code> = {value}")
-        await notify(context.application, "\n".join(lines))
-
-
-# ---------- main ----------
 async def main():
-    if not BOT_TOKEN or BOT_TOKEN == "توکن_جدید_ربات_رو_اینجا_بذار":
-        raise RuntimeError(
-            "BOT_TOKEN را در بالای فایل با توکن جدید رباتت عوض کن."
-        )
-
-    manager = PortManager(DB_PATH)
-    await manager.init()
-
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.bot_data["manager"] = manager
-    app.bot_data["admin_ids"] = ADMIN_IDS
-
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_start))
-    app.add_handler(CommandHandler("add", cmd_add))
-    app.add_handler(CommandHandler("get", cmd_get))
-    app.add_handler(CommandHandler("del", cmd_del))
-    app.add_handler(CommandHandler("list", cmd_list))
-    app.add_handler(CommandHandler("stats", cmd_stats))
-    app.add_handler(CommandHandler("purge", cmd_purge))
-
-    await app.initialize()
-    await app.start()
-    await app.updater.start_polling()
-    logger.info("بات آنلاین شد ✅")
-
-    expiry_task = asyncio.create_task(
-        expiration_worker(manager, app, PURGE_INTERVAL)
-    )
-
+    if "توکن" in BOT_TOKEN: raise RuntimeError("BOT_TOKEN را عوض کن")
+    db=DB(DB_PATH); await db.init()
+    app=ApplicationBuilder().token(BOT_TOKEN).build()
+    app.bot_data["db"]=db; app.bot_data["admins"]=ADMIN_IDS
+    for cmd,fn in [("start",start),("help",start),("add",add),("perm",perm),("extend",extend),("auto",auto),("unauto",unauto),("get",get),("del",dele),("list",lst),("stats",stats),("purge",purge)]:
+        app.add_handler(CommandHandler(cmd, fn))
+    await app.initialize(); await app.start(); await app.updater.start_polling()
+    log.info("ONLINE")
+    task=asyncio.create_task(worker(db,app,PURGE_INTERVAL))
     try:
-        await notify(app, "✅ ربات مدیریت پورت فعال شد.")
+        await notify(app, "✅ ربات فعال شد")
         await asyncio.Event().wait()
     finally:
-        expiry_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await expiry_task
+        task.cancel()
+        with suppress(asyncio.CancelledError): await task
+        await app.updater.stop(); await app.stop(); await app.shutdown()
 
-        await app.updater.stop()
-        await app.stop()
-        await app.shutdown()
-        logger.info("بات متوقف شد.")
-
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("توقف شد. 💀")
+if __name__=="__main__":
+    try: asyncio.run(main())
+    except KeyboardInterrupt: print("Stop")
