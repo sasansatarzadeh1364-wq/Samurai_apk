@@ -626,4 +626,4 @@ async def cmd_unauto(update, context):
 
     ok = await manager.set_auto(name, None)
     if not ok:
-        await update.effective_message.reply_text("❌ پورت پیدا ن
+        await update.effective_message.reply_text("❌ پیام ...")
